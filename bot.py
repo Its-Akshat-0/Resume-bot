@@ -1,8 +1,13 @@
 import base64
+import binascii
 import json
+import logging
 import os
+import sqlite3
+from contextlib import closing
 from email.message import EmailMessage
 from io import BytesIO
+from pathlib import Path
 from typing import TypedDict
 
 from dotenv import load_dotenv
@@ -13,11 +18,14 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
+from pypdf.errors import DependencyError, PdfReadError
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 REPLIED_LABEL = "Resume-Replied"
+REPLY_DB_PATH = Path(os.getenv("REPLY_DB_PATH") or Path(__file__).with_name("resume_replies.sqlite3"))
 HR_NAME = os.getenv("HR_NAME", "Satyam Gupta")
 COMPANY_NAME = os.getenv("COMPANY_NAME", "LumiRaptors")
 
@@ -89,7 +97,7 @@ def get_or_create_label(service, label_name: str) -> str:
 
 def parse_message_payload(service, msg_id: str, payload: dict) -> tuple[str, str]:
     body_text = ""
-    pdf_text = ""
+    pdf_texts = []
     stack = [payload]
 
     while stack:
@@ -114,12 +122,20 @@ def parse_message_payload(service, msg_id: str, payload: dict) -> tuple[str, str
                 .get(userId="me", messageId=msg_id, id=body["attachmentId"])
                 .execute()
             )
-            pdf_bytes = base64.urlsafe_b64decode(attachment["data"])
-            reader = PdfReader(BytesIO(pdf_bytes))
-            extracted_pages = [page.extract_text() or "" for page in reader.pages[:2]]
-            pdf_text = "\n".join(extracted_pages)
+            try:
+                pdf_bytes = base64.urlsafe_b64decode(attachment["data"])
+                reader = PdfReader(BytesIO(pdf_bytes))
+                extracted_pages = [page.extract_text() or "" for page in reader.pages[:2]]
+            except (PdfReadError, DependencyError, binascii.Error) as exc:
+                logger.warning(
+                    "Skipping unreadable PDF in Gmail message %s (%s)",
+                    msg_id,
+                    type(exc).__name__,
+                )
+                continue
+            pdf_texts.append("\n".join(extracted_pages))
 
-    return body_text.strip(), pdf_text.strip()
+    return body_text.strip(), "\n".join(pdf_texts).strip()
 
 
 def fetch_email_node(state: BotState) -> dict:
@@ -145,6 +161,7 @@ def extract_candidate_node(state: BotState) -> dict:
     prompt = (
         "Analyze the following incoming email and attached PDF resume text.\n"
         "1. Decide if this is a job/internship application or resume submission.\n"
+        "If no PDF text is available, classify it as an application only if the subject or email body clearly indicates one.\n"
         "2. Extract the candidate's name.\n"
         "3. Extract the specific post/role they applied for (check email subject, email body, and resume headline/objective).\n\n"
         f"Subject: {state['subject']}\n"
@@ -166,8 +183,6 @@ def should_reply(state: BotState) -> str:
 
 
 def send_reply_node(state: BotState) -> dict:
-    service = get_gmail_service()
-    label_id = get_or_create_label(service, REPLIED_LABEL)
 
     reply_body = (
         f"Hi {state['candidate_name']},\n\n"
@@ -191,16 +206,45 @@ def send_reply_node(state: BotState) -> dict:
     msg.set_content(reply_body)
 
     raw_encoded = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
-    service.users().messages().send(
+    thread_id = state["thread_id"]
+    service = get_gmail_service()
+    send_request = service.users().messages().send(
         userId="me",
-        body={"raw": raw_encoded, "threadId": state["thread_id"]},
-    ).execute()
+        body={"raw": raw_encoded, "threadId": thread_id},
+    )
 
+    with closing(sqlite3.connect(REPLY_DB_PATH, timeout=10)) as db:
+        with db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS replies "
+                "(thread_id TEXT PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0)"
+            )
+            claimed = db.execute(
+                "INSERT INTO replies (thread_id) VALUES (?) ON CONFLICT(thread_id) DO NOTHING",
+                (thread_id,),
+            ).rowcount == 1
+
+        if claimed:
+            # Keep the claim if Gmail's delivery result is uncertain.
+            send_request.execute(num_retries=0)
+            with db:
+                db.execute("UPDATE replies SET sent = 1 WHERE thread_id = ?", (thread_id,))
+        elif not db.execute(
+            "SELECT sent FROM replies WHERE thread_id = ?", (thread_id,)
+        ).fetchone()[0]:
+            return {
+                "result_log": f"Skipped thread {thread_id}: reply in progress or delivery needs review."
+            }
+
+    label_id = get_or_create_label(service, REPLIED_LABEL)
     service.users().threads().modify(
         userId="me",
-        id=state["thread_id"],
+        id=thread_id,
         body={"addLabelIds": [label_id]},
     ).execute()
+
+    if not claimed:
+        return {"result_log": f"Restored reply label for thread {thread_id}."}
 
     return {
         "result_log": f"Replied to {state['candidate_name']} for '{state['applied_post']}' ({state['sender_email']})"
