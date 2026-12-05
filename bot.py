@@ -205,8 +205,7 @@ def send_reply_node(state: BotState) -> dict:
     return {
         "result_log": f"Replied to {state['candidate_name']} for '{state['applied_post']}' ({state['sender_email']})"
     }
-
-
+    
 def create_resume_graph():
     workflow = StateGraph(BotState)
     workflow.add_node("fetch_email", fetch_email_node)
