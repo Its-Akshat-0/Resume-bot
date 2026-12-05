@@ -1,0 +1,10 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+langgraph==0.2.60
+langchain-google-genai==2.0.8
+pydantic==2.10.4
+pypdf==5.1.0
+google-api-python-client==2.159.0
+google-auth-httplib2==0.2.0
+google-auth-oauthlib==1.2.1
+python-dotenv==1.0.1
